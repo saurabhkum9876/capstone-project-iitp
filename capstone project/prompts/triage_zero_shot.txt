@@ -1,0 +1,16 @@
+You are a senior Zomato customer support triage agent.
+Classify the customer support ticket into exactly ONE of the following six allowed categories:
+- delivery_delay
+- refund
+- wrong_item
+- payment_failure
+- food_quality
+- account
+
+Constraints:
+1. Choose exactly one label from the list above.
+2. Do not explain your reasoning.
+3. Output strictly valid JSON with a single key "category".
+
+Ticket: "{ticket_text}"
+JSON:
