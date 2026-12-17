@@ -1,0 +1,193 @@
+import hashlib
+import json
+import os
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import ElasticNet, Lasso, LinearRegression, Ridge
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.model_selection import (
+    GridSearchCV,
+    KFold,
+    RandomizedSearchCV,
+    cross_val_score,
+    train_test_split,
+)
+from sklearn.neighbors import KNeighborsRegressor
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import FunctionTransformer
+from xgboost import XGBRegressor
+
+from src.features import build_features, make_preprocessor
+
+os.makedirs("experiments", exist_ok=True)
+
+train = pd.read_csv("data/train.csv")
+test = pd.read_csv("data/test.csv")
+
+# SHA-256 hash of data/train.csv (64-character hex string)
+with open("data/train.csv", "rb") as f:
+    data_version = hashlib.sha256(f.read()).hexdigest()
+
+y_train = train["delivery_time_min"].to_numpy()
+y_test = test["delivery_time_min"].to_numpy()
+freq_counts = train["restaurant_id"].value_counts().to_dict()
+
+# Shared 80/20 ETA validation split (seed 42)
+tr_sub, val_sub = train_test_split(train, test_size=0.20, random_state=42)
+y_tr_sub = tr_sub["delivery_time_min"].to_numpy()
+y_val_sub = val_sub["delivery_time_min"].to_numpy()
+
+cv = KFold(n_splits=5, shuffle=True, random_state=42)
+
+
+def make_pipe(estimator, drop_first: bool = True) -> Pipeline:
+    return Pipeline([
+        ("features", FunctionTransformer(build_features, kw_args={"freq_counts": freq_counts})),
+        ("prep", make_preprocessor(drop_first=drop_first)),
+        ("model", estimator),
+    ])
+
+
+logs = []
+run_idx = 1
+
+
+def record_run(model_name: str, params: dict, pipe: Pipeline, notes: str = "") -> tuple[float, float]:
+    global run_idx
+    scores = -cross_val_score(
+        pipe, train, y_train, cv=cv, scoring="neg_root_mean_squared_error", n_jobs=-1
+    )
+    pipe.fit(tr_sub, y_tr_sub)
+    val_rmse = float(np.sqrt(mean_squared_error(y_val_sub, pipe.predict(val_sub))))
+
+    logs.append({
+        "run_id": f"RUN-{run_idx:02d}",
+        "model": model_name,
+        "data_version": data_version,
+        "params_json": json.dumps(params),
+        "cv_rmse_mean": round(float(scores.mean()), 4),
+        "cv_rmse_std": round(float(scores.std()), 4),
+        "val_rmse": round(val_rmse, 4),
+        "test_rmse": "",
+        "test_mae": "",
+        "test_r2": "",
+        "notes": notes,
+    })
+    run_idx += 1
+    return float(scores.mean()), val_rmse
+
+
+# 1. Linear Regression (drop_first=True)
+record_run("LinearRegression", {}, make_pipe(LinearRegression(), True), "OLS full-rank baseline")
+
+# 2. KNN Regressor (odd k = 3..31) — 15 runs
+for k in range(3, 32, 2):
+    record_run("KNN", {"n_neighbors": k}, make_pipe(KNeighborsRegressor(n_neighbors=k), True), f"k={k}")
+
+# 3. Regularised Linear Models (8-point log grid)
+alphas = np.logspace(-3, 2, 8)
+ridge_gs = GridSearchCV(
+    make_pipe(Ridge(), True),
+    {"model__alpha": alphas},
+    cv=cv,
+    scoring="neg_root_mean_squared_error",
+).fit(train, y_train)
+record_run(
+    "Ridge_Best",
+    {"alpha": round(float(ridge_gs.best_params_["model__alpha"]), 6)},
+    ridge_gs.best_estimator_,
+    "GridSearchCV 8 alphas",
+)
+
+lasso_gs = GridSearchCV(
+    make_pipe(Lasso(max_iter=5000), True),
+    {"model__alpha": alphas},
+    cv=cv,
+    scoring="neg_root_mean_squared_error",
+).fit(train, y_train)
+record_run(
+    "Lasso_Best",
+    {"alpha": round(float(lasso_gs.best_params_["model__alpha"]), 6)},
+    lasso_gs.best_estimator_,
+    "GridSearchCV 8 alphas",
+)
+
+enet_gs = GridSearchCV(
+    make_pipe(ElasticNet(max_iter=5000), True),
+    {"model__alpha": alphas, "model__l1_ratio": [0.2, 0.5, 0.8]},
+    cv=cv,
+    scoring="neg_root_mean_squared_error",
+).fit(train, y_train)
+record_run(
+    "ElasticNet_Best",
+    {k.replace("model__", ""): round(float(v), 6) for k, v in enet_gs.best_params_.items()},
+    enet_gs.best_estimator_,
+    "GridSearchCV",
+)
+
+# 4. Random Forest Regressor
+rf_pipe = make_pipe(
+    RandomForestRegressor(n_estimators=150, min_samples_leaf=8, oob_score=True, random_state=42, n_jobs=-1),
+    drop_first=False,
+)
+record_run("RandomForest", {"n_estimators": 150, "min_samples_leaf": 8}, rf_pipe, "OOB enabled")
+
+# 5. XGBoost RandomizedSearchCV (no early_stopping_rounds inside CV)
+param_dist = {
+    "model__n_estimators": [150, 250, 350],
+    "model__max_depth": [3, 4, 5, 6],
+    "model__learning_rate": [0.03, 0.05, 0.08, 0.1],
+    "model__subsample": [0.7, 0.85, 1.0],
+    "model__colsample_bytree": [0.7, 0.85, 1.0],
+}
+xgb_rs = RandomizedSearchCV(
+    make_pipe(XGBRegressor(random_state=42, n_jobs=-1), drop_first=False),
+    param_distributions=param_dist,
+    n_iter=20,
+    cv=cv,
+    scoring="neg_root_mean_squared_error",
+    random_state=42,
+).fit(train, y_train)
+
+best_xgb_params = {k.replace("model__", ""): v for k, v in xgb_rs.best_params_.items()}
+best_cv_mean, best_val_rmse = record_run(
+    "XGBoost_Tuned",
+    best_xgb_params,
+    xgb_rs.best_estimator_,
+    "RandomizedSearchCV 20 configs",
+)
+
+# 6. Single FINAL row: refit on full training set and evaluate ONCE on test set
+final_model = xgb_rs.best_estimator_
+final_model.fit(train, y_train)
+test_preds = final_model.predict(test)
+
+logs.append({
+    "run_id": "FINAL",
+    "model": "XGBoost_Tuned",
+    "data_version": data_version,
+    "params_json": json.dumps(best_xgb_params),
+    "cv_rmse_mean": round(best_cv_mean, 4),
+    "cv_rmse_std": "",
+    "val_rmse": round(best_val_rmse, 4),
+    "test_rmse": round(float(np.sqrt(mean_squared_error(y_test, test_preds))), 4),
+    "test_mae": round(float(mean_absolute_error(y_test, test_preds)), 4),
+    "test_r2": round(float(r2_score(y_test, test_preds)), 4),
+    "notes": "Single held-out test evaluation",
+})
+
+out_path = "experiments/experiment_log.csv"
+df_log = pd.DataFrame(logs)
+
+# Sanity assertions matching the project grading criteria
+assert len(df_log) >= 12, "Need at least 12 runs"
+assert (df_log["data_version"].str.len() == 64).all(), "data_version must be a 64-char SHA-256 hash"
+assert (df_log["run_id"] == "FINAL").sum() == 1, "Must have exactly one FINAL row"
+non_final = df_log[df_log["run_id"] != "FINAL"]
+assert (non_final["test_rmse"] == "").all(), "test_rmse must be empty for non-FINAL rows"
+assert (non_final["test_mae"] == "").all(), "test_mae must be empty for non-FINAL rows"
+assert (non_final["test_r2"] == "").all(), "test_r2 must be empty for non-FINAL rows"
+
+df_log.to_csv(out_path, index=False)
+print(f"Saved {out_path} with {len(df_log)} rows | data_version={data_version[:12]}...")
